@@ -14,7 +14,8 @@ const SKIP = '(?:(?:any|added|artificial)\\s+)*'
 const FREE_FROM = [
   new RegExp(`${B}(${L}+)[- ]free(?!${L})`, 'giu'),                                  // pork-free, gelatin free
   new RegExp(`${B}free\\s+(?:from|of)\\s+${SKIP}(${SUBJ})`, 'giu'),                  // free from alcohol
-  new RegExp(`${B}(?:contains?\\s+no|containing\\s+no|does\\s+not\\s+contain|doesn't\\s+contain|made\\s+without|without|no)\\s+${SKIP}(${SUBJ})`, 'giu'),
+  new RegExp(`${B}(?:contains?\\s+no|containing\\s+no|does\\s+not\\s+contain|doesn't\\s+contain|made\\s+without|without)\\s+${SKIP}(${SUBJ})`, 'giu'),
+  new RegExp(`${B}no\\s+${SKIP}(${L}+)`, 'giu'),                                       // a bare "no" names one subject only: "no pork or gelatin" still flags the gelatin
   new RegExp(`(?:خال(?:ي|يه|ية)?\\s+من|بدون|لا\\s+يحتوي\\s+على|يخلو\\s+من)\\s+${SKIP}(${SUBJ})`, 'gu'), // Arabic
   new RegExp(`${B}(?:sans|ohne|sin)\\s+(${SUBJ})`, 'giu'),                           // French, German, Spanish
 ]
@@ -22,11 +23,27 @@ const FIXED_FREE_FROM = [[/non[- ]?alcoholic/giu, ['alcohol']]]
 const FREE_STOP = new Set(['any', 'added', 'the', 'a', 'of', 'from', 'and', 'or'])
 
 const HALAL = new RegExp(`${B}(?:halal|حلال)(?!${L})`, 'iu')
-const NOT_HALAL = new RegExp(`${B}(?:non|not|no)[- ]?halal|غير\\s+حلال`, 'iu')
+// Deliberately ASCII \b for the Latin alternative (unchanged by the §B boundary fix): a glued
+// "xénot halal" still blocks the halal claim — blocking a claim is the safe direction.
+// WP-HS4: negated and hedged wording ("not certified halal", "halal status unknown", "halal?", "pas halal",
+// "غير معتمد حلال", ...) is not a claim either.
+const NOT_HALAL = new RegExp([
+  `\\b(?:non|not|no|un)[- ]?(?:certified[- ]\\s*)?halal`,
+  `\\bhalal\\b[^.]{0,40}?\\b(?:unknown|unconfirmed|unverified|pending|not\\s+(?:certified|confirmed|verified|guaranteed))\\b`,
+  `\\bask\\s+about\\s+halal`, `\\bhalal\\s*\\?`, `\\bnot\\s+suitable\\s+for\\s+halal`,
+  `\\b(?:non|pas)\\s+(?:certifi\\S*\\s+)?halal`, `\\b(?:nicht|kein\\S*)\\s+halal`, `\\bno\\s+es\\s+halal`, `\\bsin\\s+certificaci\\S*\\s+halal`,
+  `غير\\s+(?:معتمد\\s+|مضمون\\s+)?حلال`, `ليس\\s+حلال`,
+].join('|'), 'iu')
 const CERT_WORDS = new RegExp(`${B}(?:halal|certified|certification|certificate|حلال|معتمد|شهادة)(?!${L})`, 'giu')
 const FILLER = new RegExp(`${B}(?:and|with|of|the|an?|contains?|product|from)(?!${L})`, 'giu')
 const MAY_CONTAIN = new RegExp(`^(?:may\\s+contain|can\\s+contain|might\\s+contain|peut\\s+contenir|kann\\s+spuren\\s+von|قد\\s+يحتوي\\s+على)\\s*(?:traces?\\s+of\\s+|آثار\\s+من\\s+|اثار\\s+من\\s+)?`, 'iu')
+// WP-HS4: a head that is only a precautionary phrase ("May contain:", "May contain traces of:", "Traces:") makes
+// the list after the colon traces, for that sentence only
+const TRACES_ONLY = /^traces?(?:\s+of)?$/iu
+const isTraceHead = (h) => TRACES_ONLY.test(h) || (MAY_CONTAIN.test(h) && (!h.replace(MAY_CONTAIN, '').trim() || TRACES_ONLY.test(h.replace(MAY_CONTAIN, '').trim())))
 const HEADING = /^(?:ingredients?|ingr[eé]dients?|zutaten|ingredientes|ingredienti|composition|inhaltsstoffe|contenido|contains?|المكونات|مكونات)$/iu
+// WP-HS4 review fix: a trace list ends where an ingredients heading starts ("May contain: nuts\nIngredients: pork")
+const EMBEDDED_HEADING = new RegExp(`(?:^|,\\s*)${HEADING.source.slice(1, -1)}\\s*:`, 'iu')
 
 const SOURCES = [
   ['porcine', new RegExp(`${B}(?:porcine|pork|pig|swine)(?!${L})|خنزير`, 'iu')],
@@ -43,6 +60,11 @@ function detectSource(text) {
   if (hit.animal && hit.plant) return 'mixed'          // "animal and vegetable fat": cannot be trusted either way
   return SOURCES.map(([k]) => k).find((k) => hit[k]) ?? null
 }
+
+/** The source kinds one word names, with the same patterns and word boundaries as detectSource ("fish" -> ['fish'],
+    "plant-based" -> ['plant'], "xéfish" -> []). The engine uses it to check that a stated source qualifies the
+    rule's own mention (AUD-01); detectSource and item.source are unchanged. */
+export const sourcesInWord = (word) => SOURCES.filter(([, re]) => re.test(word)).map(([k]) => k)
 
 /** Remove "X-free", "contains no X", "خال من X", ... from a text and return what they said. */
 export function takeFreeFrom(text) {
@@ -79,8 +101,15 @@ function extractGroups(part) {
   return { head: head.replace(/\s+/g, ' ').trim(), groups }
 }
 
+// An alcohol word used only as a flavour name, on a label that says non-alcoholic (Unicode
+// boundaries on both the gate and the phrase: a glued letter switches neither on).
+const ALC_FLAVOUR = /(^|[^\p{L}\p{N}_])(?:rum|wine|brandy|beer|whisky|whiskey|vodka|liqueur)\s+flavo[u]?r(?:ing)?(?![\p{L}\p{N}_])/giu
+const NON_ALCOHOLIC = /(^|[^\p{L}\p{N}_])non[- ]?alcoholic(?![\p{L}\p{N}_])/iu
+
 function finalizeItem(raw, ctx) {
   let text = raw.replace(/\s+/g, ' ').trim()
+  if (!text) return null
+  if (ctx.nonAlcoholic) text = text.replace(ALC_FLAVOUR, (_m, lead) => `${lead || ''} `).replace(/\s+/g, ' ').trim()
   if (!text) return null
   if (MAY_CONTAIN.test(text)) { ctx.state.trace = true; text = text.replace(MAY_CONTAIN, '').trim() }
   let claimHalal = false, claimNotHalal = false
@@ -119,34 +148,47 @@ function parseList(str, ctx) {
 const NUTRITION = /(?:^|[^\p{L}])(?:energy|kcal|kj|calories|protein|carbohydrates?|saturates|الطاقة|سعرات)(?!\p{L})|nutrition(?:al)?\s+(?:facts|information|value)|per\s+100\s?(?:g|ml)/giu
 
 /**
- * @returns {{ original: string, normalized: string, heading: boolean, items: object[], statements: object[],
+ * @returns {{ original: string, normalized: string, heading: boolean, items: object[], headItems: object[], statements: object[],
  *   claims: { halal: boolean }, nutritionTable: boolean, recognizedRatio: number, credible: boolean }}
+ * `headItems` (WP-HS4): what a non-heading text before a colon names ("Pork sausage: ..."). The engine checks them
+ * like items, but they never count towards credibility and are not part of `items`.
  */
 export function parseIngredients(raw) {
   const original = String(raw ?? '')
-  const normalized = normalizeText(original)
-  const ctx = { claims: { halal: false }, statements: [] }
-  const items = []
+  // "0% alcohol" is a free-from claim, but normalisation strips percentages — rewrite it first
+  const prepared = original.replace(/(^|[^\p{L}\p{N}_])0(?:\.0)?\s?%\s?alcohol(?![\p{L}\p{N}_])/giu, '$1alcohol-free')
+  const normalized = normalizeText(prepared)
+  const ctx = { claims: { halal: false }, statements: [], nonAlcoholic: NON_ALCOHOLIC.test(normalized) }
+  const items = [], headItems = []
   let heading = false
   for (const sentence of normalized.split(/\.\s+/).map((s) => s.replace(/\.+$/, '').trim()).filter(Boolean)) {
-    let list = sentence
+    let list = sentence, listTrace = false
     const c = sentence.indexOf(':')
     if (c >= 0) {
       const head = sentence.slice(0, c).trim()
       list = sentence.slice(c + 1).trim()
       if (HEADING.test(head)) heading = true
+      else if (isTraceHead(head)) listTrace = true
       else {                                           // "Contains no pork or alcohol: ...", "Pizza: ..."
         const ff = takeFreeFrom(head)
         if (ff.subjects.length) ctx.statements.push({ type: 'free-from', subjects: ff.subjects, text: head })
-        if (HALAL.test(head) && !NOT_HALAL.test(head)) ctx.claims.halal = true
+        if (HALAL.test(head) && !NOT_HALAL.test(sentence)) ctx.claims.halal = true // whole sentence: "Halal certification: pending"
+        // its own claims/statements: the two lines above already judged the head's claim and free-from wording
+        if (ff.text) headItems.push(...parseList(ff.text, { ...ctx, claims: { halal: false }, statements: [], state: { trace: false }, parent: null }))
       }
     }
-    if (list) items.push(...parseList(list, { ...ctx, state: { trace: false }, parent: null }))
+    let rest = ''
+    if (listTrace) {
+      const m = EMBEDDED_HEADING.exec(list)
+      if (m) { rest = list.slice(m.index + m[0].length).trim(); list = list.slice(0, m.index).trim(); heading = true }
+    }
+    if (list) items.push(...parseList(list, { ...ctx, state: { trace: listTrace }, parent: null }))
+    if (rest) items.push(...parseList(rest, { ...ctx, state: { trace: false }, parent: null }))
   }
   const markers = new Set((normalized.match(NUTRITION) || []).map((m) => m.toLowerCase()))
   const nutritionTable = markers.size >= 2 || /nutrition(?:al)?\s+(?:facts|information|value)/i.test(normalized)
   const real = items.filter((i) => !i.trace)
   const recognizedRatio = real.length ? real.filter((i) => i.recognized).length / real.length : 0
   const credible = !nutritionTable && real.length > 0 && recognizedRatio >= (heading ? 0.25 : 0.5)
-  return { original, normalized, heading, items, statements: ctx.statements, claims: ctx.claims, nutritionTable, recognizedRatio, credible }
+  return { original, normalized, heading, items, headItems, statements: ctx.statements, claims: ctx.claims, nutritionTable, recognizedRatio, credible }
 }
