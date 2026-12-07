@@ -432,3 +432,45 @@ describe('AUD-01 M-1 (owner, 2026-12-07): a permitted source never clears a ment
     expect(v(t)).toBe('warn'); expect(ids(t)).toEqual(['enzymes'])
   })
 })
+
+describe('Enzyme coverage (owner, 2026-12-07): an enzyme whose item states an animal source is never ok', () => {
+  const v = (t) => analyze(t, { trusted: true }).v
+  const ids = (t) => analyze(t, { trusted: true }).found.map((f) => f.id)
+  // the exact must-warn inputs of the enzyme coverage authorization; each one returned ok before this package
+  it.each([
+    ['EZ-W1', 'Sugar, enzymes (animal)'],
+    ['EZ-W2', 'Sugar, animal-derived enzymes'],
+    ['EZ-W3', 'Sugar, enzymes of animal origin'],
+    ['EZ-W4', 'Sugar, bovine enzymes'],
+    ['EZ-W5', 'Sugar, animal-enzymes'],
+    ['EZ-W6', 'سكر، إنزيمات حيوانية'],
+    ['EZ-W7', 'سكر، انزيم حيواني'],
+  ])('%s must warn: %s', (_id, t) => {
+    expect(v(t)).toBe('warn'); expect(ids(t)).toEqual(['enzymes'])
+  })
+  // the exact must-keep inputs of the authorization: a permitted source keeps an enzyme ok
+  it.each([
+    ['EZ-K1', 'Sugar, microbial enzymes'],
+    ['EZ-K2', 'Sugar, enzymes (microbial)'],
+    ['EZ-K3', 'Sugar, plant enzymes'],
+    ['EZ-K4', 'Sugar, microbial lipase'],
+    ['EZ-K5', 'Sugar, lipase (microbial)'],
+  ])('%s stays ok: %s', (_id, t) => {
+    expect(v(t)).toBe('ok'); expect(ids(t)).toEqual([])
+  })
+  // constructed (not owner-listed): a permitted source next to an animal one, a halal claim, or a bracket split by a comma
+  // never clears the animal-sourced enzyme
+  it.each([
+    ['EZ-C1', 'Sugar, enzymes (animal or microbial)'],
+    ['EZ-C2', 'Halal. Sugar, bovine enzymes'],
+    ['EZ-C3', 'Sugar, enzymes (microbial, animal)'],
+  ])('%s must warn: %s', (_id, t) => {
+    expect(v(t)).toBe('warn'); expect(ids(t)).toEqual(['enzymes'])
+  })
+  // constructed (not owner-listed): a free-from phrase states no source, so it does not make an enzyme animal-sourced
+  it.each([
+    ['EZ-C4', 'Sugar, animal-free enzymes'],
+  ])('%s stays ok: %s', (_id, t) => {
+    expect(v(t)).toBe('ok'); expect(ids(t)).toEqual([])
+  })
+})

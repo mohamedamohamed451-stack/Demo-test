@@ -498,3 +498,24 @@ describe('AUD-01 M-1: Barcode-path regressions for a conflicting source inside t
     expect(o.conflict).toBe(false); expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['enzymes'])
   })
 })
+
+describe('Enzyme coverage: Barcode-path regressions for an enzyme with an explicitly stated animal source', () => {
+  // only the Open Food Facts HTTP call is replaced (no live calls in tests): a deterministic offline record with HTTP 200,
+  // OFF status 1 and every requested field. lookupProduct, field selection, trust, the parser and the engine all run for real.
+  // The Arabic record follows the existing A01-7 pattern: lang 'ar', the text in ingredients_text, no English field.
+  async function lookup(t, lang) {
+    const calls = []
+    const product = { product_name: 'Test Product', brands: 'Test Brand', labels: '', lang, ingredients_text: t, ingredients_text_en: lang === 'en' ? t : '' }
+    const fetchFn = async (url) => { calls.push(url); return { status: 200, json: async () => ({ status: 1, code: '3017624010701', product }) } }
+    return { o: await lookupProduct('3017624010701', { fetchFn }), calls }
+  }
+  it.each([
+    ['EZ-W1', 'Sugar, enzymes (animal)', 'en', 'ingredients_text_en'],
+    ['EZ-W7', 'سكر، انزيم حيواني', 'ar', 'ingredients_text'],
+  ])('%s through lookupProduct: a trusted record warns, never ok: %s', async (_id, t, lang, field) => {
+    const { o, calls } = await lookup(t, lang)
+    expect(calls).toEqual([productUrl('3017624010701')])
+    expect(o.kind).toBe('product'); expect(o.ingredientsSource).toBe(field); expect(o.trusted).toBe(true)
+    expect(o.conflict).toBe(false); expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['enzymes'])
+  })
+})

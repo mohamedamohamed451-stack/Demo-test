@@ -427,6 +427,16 @@ function sourceClears(rule, item) {
   return true
 }
 
+// Enzyme coverage (owner, 2026-12-07): an enzyme named only by its generic word ("enzymes", "إنزيمات"), which the rule's
+// own pattern leaves alone, is a mention of the enzymes rule when its item states an animal source: a word that rule 4
+// treats as one (SOURCES kinds animal or porcine), read after free-from phrases are taken out ("animal-free enzymes"
+// states none). The item then takes the unchanged AUD-01 path (sourceClears), which never clears it: the animal source is
+// either attached and not permitted, or lies outside every attached phrase (rule 4). Bare "enzymes" with no animal source
+// stays as it was (D1, a separate owner decision), and so does a permitted source alone ("microbial enzymes").
+const ENZYME_WORD = /(^|[^\p{L}\p{N}_])enzymes?(?![\p{L}\p{N}_])|[اأإآ]نزيم/iu
+const namesAnimalSourcedEnzyme = (item) => ENZYME_WORD.test(item.text) && tokens(takeFreeFrom(item.original).text)
+  .some(({ w }) => { const k = sourcesInWord(w); return k.includes('animal') || k.includes('porcine') })
+
 // OCR near-miss guard: a token that is a near-miss spelling of a flagged ingredient word must
 // never pass as clean. Deliberately narrow: same first letter, Damerau distance <= 1 (<= 2 for
 // long words); known ingredient words and exact rule words are never suspects.
@@ -478,7 +488,7 @@ export function analyze(text, { trusted = true } = {}) {
   const checked = [...parsed.items, ...parsed.headItems] // WP-HS4: a non-heading text before a colon is checked too
   for (const item of checked) {
     for (const rule of RULES) {
-      if (!matches(rule, item.text)) continue
+      if (!matches(rule, item.text) && !(rule.id === 'enzymes' && namesAnimalSourcedEnzyme(item))) continue
       if (rule.subjects && item.freeFrom.length && !(rule.keepRe && rule.keepRe.test(item.text)) && item.freeFrom.some((s) => rule.subjects.includes(s))) continue          // "pork-free", "no meat"
       if (rule.okSources) {
         // An E-number mention is only cleared by a source stated for that E-number itself
