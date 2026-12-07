@@ -428,3 +428,73 @@ describe('WP-HS3 G5: HTTP errors are distinct from network/malformed outcomes', 
     expect(o.v).toBe('ok')
   })
 })
+
+describe('AUD-01: on the Barcode path a source word of another ingredient no longer clears a flag', () => {
+  // an OFF-shaped offline record (HTTP 200, OFF status 1, every requested field) carrying an audit input verbatim
+  const record = (product) => async () => ({
+    status: 200,
+    json: async () => ({ status: 1, code: '3017624010701', product: { product_name: 'Test Product', brands: 'Test Brand', labels: '', ...product } }),
+  })
+  it('English records with the audit inputs A01-2 and A01-4 are trusted and warn, never ok', async () => {
+    for (const t of ['Sugar, gelatine and vegetable oil, water', 'Sugar, gelatin (fish and bovine), water']) {
+      const o = await lookupProduct('3017624010701', { fetchFn: record({ lang: 'en', ingredients_text: t, ingredients_text_en: t }) })
+      expect(o.kind, t).toBe('product'); expect(o.trusted, t).toBe(true)
+      expect(o.v, t).toBe('warn'); expect(o.found.map((f) => f.id), t).toEqual(['gelatin'])
+    }
+  })
+  it('an Arabic record with the audit input A01-7 is trusted and warns, never ok', async () => {
+    const t = 'سكر، زيت نباتي وجيلاتين'
+    const o = await lookupProduct('3017624010701', { fetchFn: record({ lang: 'ar', ingredients_text: t, ingredients_text_en: '' }) })
+    expect(o.kind).toBe('product'); expect(o.trusted).toBe(true)
+    expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['gelatin'])
+  })
+  it('a source that qualifies the ingredient itself still lets an English record be ok', async () => {
+    const t = 'Sugar, gelatine (fish)'
+    const o = await lookupProduct('3017624010701', { fetchFn: record({ lang: 'en', ingredients_text: t, ingredients_text_en: t }) })
+    expect(o.kind).toBe('product'); expect(o.trusted).toBe(true); expect(o.v).toBe('ok')
+  })
+  it.each(['Sugar, venison fish gelatin', 'Sugar, gelatin from fish venison'])('follow-up (strict Q1): an English record with an unrecognised word in the source phrase is trusted and warns, never ok: %s', async (t) => {
+    const o = await lookupProduct('3017624010701', { fetchFn: record({ lang: 'en', ingredients_text: t, ingredients_text_en: t }) })
+    expect(o.kind).toBe('product'); expect(o.trusted).toBe(true)
+    expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['gelatin'])
+  })
+})
+
+describe('AUD-01 follow-up 2: Barcode-path regressions for F-1 and F-2', () => {
+  // a deterministic offline OFF record (HTTP 200, OFF status 1, every requested field); every fetch call is recorded
+  async function lookup(t) {
+    const calls = []
+    const product = { product_name: 'Test Product', brands: 'Test Brand', labels: '', lang: 'en', ingredients_text: t, ingredients_text_en: t }
+    const fetchFn = async (url) => { calls.push(url); return { status: 200, json: async () => ({ status: 1, code: '3017624010701', product }) } }
+    return { o: await lookupProduct('3017624010701', { fetchFn }), calls }
+  }
+  it.each([
+    ['F1-01', 'Sugar, skin fish gelatin'],
+    ['F2-01', 'Sugar, fish gelatin (venison)'],
+  ])('%s through lookupProduct: a trusted English record warns, never ok: %s', async (_id, t) => {
+    const { o, calls } = await lookup(t)
+    expect(calls).toEqual([productUrl('3017624010701')])
+    expect(o.kind).toBe('product'); expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(true)
+    expect(o.conflict).toBe(false); expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['gelatin'])
+  })
+})
+
+describe('AUD-01 M-1: Barcode-path regressions for a conflicting source inside the ingredient mention', () => {
+  // only the Open Food Facts HTTP call is replaced (no live calls in tests): a deterministic offline record with HTTP 200,
+  // OFF status 1 and every requested field. lookupProduct, field selection, trust, the parser and the engine all run for real
+  async function lookup(t) {
+    const calls = []
+    const product = { product_name: 'Test Product', brands: 'Test Brand', labels: '', lang: 'en', ingredients_text: t, ingredients_text_en: t }
+    const fetchFn = async (url) => { calls.push(url); return { status: 200, json: async () => ({ status: 1, code: '3017624010701', product }) } }
+    return { o: await lookupProduct('3017624010701', { fetchFn }), calls }
+  }
+  it.each([
+    ['M1-W1', 'Sugar, plant animal enzyme'],
+    ['M1-W4', 'Sugar, animal enzymes (microbial)'],
+  ])('%s through lookupProduct: a trusted English record warns, never ok: %s', async (_id, t) => {
+    const { o, calls } = await lookup(t)
+    expect(calls).toEqual([productUrl('3017624010701')])
+    expect(o.kind).toBe('product'); expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(true)
+    expect(o.conflict).toBe(false); expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['enzymes'])
+  })
+})

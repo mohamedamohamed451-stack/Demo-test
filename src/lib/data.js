@@ -1,4 +1,4 @@
-import { parseIngredients } from './ingredients/parse'
+import { parseIngredients, sourcesInWord, takeFreeFrom } from './ingredients/parse'
 import { isKnownWord } from './ingredients/vocabulary'
 export const LANGS = [
   { id: 'en', mark: 'EN', native: 'English', hint: 'Learn Arabic through English' },
@@ -272,6 +272,161 @@ const matches = (rule, text) => rule.re.test(rule.except ? text.replace(rule.exc
 // A stated permissible source for E471, attached to the E471 mention itself (see the mono rule).
 const E471_QUALIFIED = /(^|[^\p{L}\p{N}_])e ?471\s*\(?\s*(?:vegetable|plant|palm|soy|sunflower|coconut)(?![\p{L}\p{N}_])|(^|[^\p{L}\p{N}_])e ?471\s+(?:from|of)\s+(?:palm oil|vegetable(?:\s+oil)?|plant|soy|sunflower|coconut)(?![\p{L}\p{N}_])/iu
 
+// AUD-01 (owner decisions D12 Q1-Q4, 2026-12-07; strict Q1; follow-up 2 rules 1-6): a stated source clears a
+// source-dependent rule only when it qualifies that rule's own mention in one approved form, exactly:
+//   (a) before it: [halal|hydrolysed]* source (link source)*                  "fish gelatin", "halal fish gelatine"
+//   (b) a closed bracket directly after it: source (link source)*, or "from" + one source   "gelatine (fish)", "(from fish)"
+//   (c) "from"/"of" directly after it: source (link source)* [origin|oil], or [skin] after "from"   "from palm oil"
+//   (d) an Arabic source directly after it: source (link source)*             "جيلاتين سمك"
+// A bracket that only restates the mention ("glycerin (E422)") is the same ingredient and is passed over first.
+// Every attached source must be permitted for the rule (Q2) and every mention must clear. A phrase that does not fit
+// its form exactly blocks clearing, and so does any other word in the item that is an animal source, one of the
+// position-bound words (halal, hydrolysed, skin, origin, oil, oils, from, of) or unknown to the vocabulary (rule 4).
+// Source words count only as whole words ("fish", "plant-based", "fish-derived"). Either way the rule's own flag
+// stays (Q3: warn, never ok). The item's original text is read because it keeps the brackets.
+const MENTION = new Map(RULES.filter((r) => r.okSources).map((r) => [r.id, new RegExp(r.re.source, `${r.re.flags.replace('g', '')}g`)]))
+const TOKEN = /[\p{L}\p{N}][\p{L}\p{N}'’-]*|[()&/,]/gu
+const LINK = new Set(['and', 'or', '&', '/', 'و', 'أو'])        // joins two sources: "fish or plant", "سمك وغزال"
+const EDGE = new Set(['(', ')', ','])                                       // a phrase ends at a bracket or a comma
+const PREFIX_QUALIFIER = new Set(['halal', 'hydrolysed'])                   // rule 1: only before the source words of form (a)
+const TRAILER = { from: new Set(['origin', 'oil', 'skin']), of: new Set(['origin', 'oil']) } // rules 1-2: only after them in (c)
+const RESTRICTED = new Set(['halal', 'hydrolysed', 'skin', 'origin', 'oil', 'oils', 'from', 'of']) // anywhere else they block
+const ARABIC = /\p{Script=Arabic}/u
+const BLOCKED = { kinds: [], blocked: true }
+const tokens = (s) => [...s.matchAll(TOKEN)].flatMap(({ 0: w, index: i }) => (/^و\p{Script=Arabic}{2,}/u.test(w)
+  ? [{ w: 'و', i, j: i + 1 }, { w: w.slice(1), i: i + 1, j: i + w.length }]   // a glued Arabic "and": "وغزال"
+  : [{ w, i, j: i + w.length }]))
+
+// a whole source word: "fish", "plant-based", "fish-derived" (owner form); not "venison-fish" or "fish2". Arabic
+// words keep the parser's own match ("سمك", "نباتي").
+const sourceWord = (w) => {
+  if (ARABIC.test(w)) return sourcesInWord(w)
+  const core = w.replace(/-$/, '').replace(/-derived$/, '')
+  return core === 'plant-based' || /^\p{L}+$/u.test(core) ? sourcesInWord(core) : []
+}
+const latinSource = (w) => (ARABIC.test(w) ? [] : sourceWord(w))
+// a word the item may hold outside the attached phrases: a source word or a vocabulary word (for a hyphenated word,
+// every part); the vocabulary decides what is known
+const knownWord = (w) => sourceWord(w).length > 0 || (w.includes('-')
+  ? w.split('-').filter(Boolean).every((p) => sourceWord(p).length > 0 || isKnownWord(p)) : isKnownWord(w))
+
+// source (link source)*: the kinds, or null when the words are not exactly that
+function sourceList(ws, sourcesOf = sourceWord) {
+  if (ws.length % 2 === 0) return null
+  const kinds = []
+  for (let n = 0; n < ws.length; n++) {
+    if (n % 2) { if (!LINK.has(ws[n].w)) return null; continue }
+    const k = sourcesOf(ws[n].w)
+    if (!k.length) return null
+    kinds.push(...k)
+  }
+  return kinds
+}
+const statement = (kinds) => (kinds ? { kinds, blocked: false } : BLOCKED)
+
+// (a) the words before the mention, nearest first, up to the edge of the item or a bracket or comma
+function prefixStatement(back) {
+  let q = 0
+  while (q < back.length && !PREFIX_QUALIFIER.has(back[q].w)) q++
+  if (!back.slice(q).every(({ w }) => PREFIX_QUALIFIER.has(w))) return BLOCKED   // a qualifier stands before every source word
+  return statement(sourceList(back.slice(0, q).reverse(), latinSource))
+}
+// (b) the inside of a closed bracket directly after the mention: permitted sources only (rule 3)
+function bracketStatement(inner, rule) {
+  const ws = tokens(inner)
+  const kinds = sourceList(ws.length === 2 && ws[0].w === 'from' ? ws.slice(1) : ws)
+  return kinds && kinds.every((k) => rule.okSources.includes(k)) ? { kinds, blocked: false } : BLOCKED
+}
+// (c) the words after "from"/"of", up to the edge of the item or a bracket or comma
+function fromOfStatement(word, ws) {
+  const n = ws.length && TRAILER[word].has(ws[ws.length - 1].w) ? ws.length - 1 : ws.length
+  return statement(sourceList(ws.slice(0, n)))
+}
+
+// the sources attached to one mention at [start, end) (end lies past any bracket that only restates it), and the
+// stretch [from, to) of the item that the mention and its attached phrases cover
+function attachedTo(S, start, end, rule) {
+  const kinds = []
+  let from = start, to = end
+  const back = []
+  for (const t of tokens(S.slice(0, start)).reverse()) { if (EDGE.has(t.w)) break; back.push(t) }
+  if (back.length && /^[\s-]*$/.test(S.slice(back[0].j, start)) && latinSource(back[0].w).length) {           // (a)
+    const a = prefixStatement(back)
+    if (a.blocked) return BLOCKED
+    kinds.push(...a.kinds); from = back[back.length - 1].i
+  }
+  let q = end
+  while (q < S.length && /\s/.test(S[q])) q++
+  if (S[q] === '(') {
+    let depth = 0, k = q
+    for (; k < S.length; k++) { if (S[k] === '(') depth++; else if (S[k] === ')' && --depth === 0) break }
+    if (k < S.length) {                                                       // (b); rule 5: an unclosed bracket never is one
+      const b = bracketStatement(S.slice(q + 1, k), rule)
+      if (b.blocked) return BLOCKED
+      kinds.push(...b.kinds); to = k + 1
+    }
+  } else {
+    const ws = []
+    for (const t of tokens(S.slice(q))) { if (EDGE.has(t.w)) break; ws.push(t) }
+    let c = null
+    if (ws.length && ws[0].i === 0) {
+      if ((ws[0].w === 'from' || ws[0].w === 'of') && ws.length > 1 && sourceWord(ws[1].w).length) c = fromOfStatement(ws[0].w, ws.slice(1)) // (c)
+      else if (ARABIC.test(ws[0].w) && sourcesInWord(ws[0].w).length) c = statement(sourceList(ws))                                     // (d)
+    }
+    if (c) { if (c.blocked) return BLOCKED; kinds.push(...c.kinds); to = q + ws[ws.length - 1].j }
+  }
+  return { kinds, blocked: false, from, to }
+}
+
+// rule 4: a word of the item outside [from, to), or glued onto the mention after mEnd ("gelatin-venison"), blocks
+// clearing when it is an animal source, a position-bound word or unknown; joining words and brackets do not
+function outsideBlocks(all, from, to, mEnd) {
+  return all.some(({ w, i, j }) => {
+    if (i >= from && i < to) {
+      if (!(i < mEnd && j > mEnd)) return false
+      w = w.slice(mEnd - i).replace(/^[-'’]+/, '')
+      if (!w) return false
+    }
+    if (EDGE.has(w) || LINK.has(w)) return false
+    const k = sourcesInWord(w)
+    return k.includes('animal') || k.includes('porcine') || RESTRICTED.has(w) || !knownWord(w)
+  })
+}
+
+// free-from phrases are taken out as the parser does for the item, but only outside brackets: a bracket after the
+// mention must hold exactly an approved form (rule 3), so "(pork-free)" stays in it and blocks
+function readable(original) {
+  let out = '', seg = '', depth = 0
+  for (const ch of original) {
+    if (depth === 0 && ch !== '(') { seg += ch; continue }
+    if (depth === 0) { out += ` ${takeFreeFrom(seg).text} `; seg = '' }
+    out += ch
+    if (ch === '(') depth++; else if (ch === ')') depth--
+  }
+  return `${out} ${takeFreeFrom(seg).text}`.replace(/\s+/g, ' ').trim()
+}
+
+// AUD-01: true only when a permitted source qualifies every mention of the rule in the item
+function sourceClears(rule, item) {
+  const S = readable(item.original)
+  const all = tokens(S)
+  const ms = [...S.matchAll(MENTION.get(rule.id))].map((m) => ({ s: m.index, e: m.index + m[0].length }))
+  // a mention that only restates the one before it in a bracket ("glycerin (E422)") is the same ingredient
+  const restates = (i) => /^\s*\(\s*$/.test(S.slice(ms[i - 1].e, ms[i].s)) && /^\s*\)/.test(S.slice(ms[i].e))
+  if (!ms.length) return false
+  for (let i = 0; i < ms.length; i++) {
+    const { s: start, e: mEnd } = ms[i]
+    let end = mEnd
+    while (i + 1 < ms.length && restates(i + 1)) end = S.indexOf(')', ms[++i].e) + 1
+    const a = attachedTo(S, start, end, rule)
+    // M-1: a source the mention itself states ("animal" in "animal enzymes", also in a bracket that restates it) is attached
+    // to it too, so it must be permitted as well; it never counts as an attachment on its own
+    const own = tokens(S.slice(start, end)).flatMap(({ w }) => sourcesInWord(w))
+    if (a.blocked || !a.kinds.length || ![...a.kinds, ...own].every((k) => rule.okSources.includes(k)) || outsideBlocks(all, a.from, a.to, mEnd)) return false
+  }
+  return true
+}
+
 // OCR near-miss guard: a token that is a near-miss spelling of a flagged ingredient word must
 // never pass as clean. Deliberately narrow: same first letter, Damerau distance <= 1 (<= 2 for
 // long words); known ingredient words and exact rule words are never suspects.
@@ -325,12 +480,13 @@ export function analyze(text, { trusted = true } = {}) {
     for (const rule of RULES) {
       if (!matches(rule, item.text)) continue
       if (rule.subjects && item.freeFrom.length && !(rule.keepRe && rule.keepRe.test(item.text)) && item.freeFrom.some((s) => rule.subjects.includes(s))) continue          // "pork-free", "no meat"
-      if (item.source && rule.okSources?.includes(item.source)) {
+      if (rule.okSources) {
         // An E-number mention is only cleared by a source stated for that E-number itself
         // ("E471 (palm)", "E471 from palm oil") — a source word elsewhere in the item, such as
         // the "vegetable" in "vegetable oil (E471)", does not state the emulsifier's source.
         const viaENumberOnly = rule.id === 'mono' && item.eNumbers.includes('e471') && !/mono-?\s*(and|&)?\s*-?diglycerides?/i.test(item.text)
-        if (!viaENumberOnly || E471_QUALIFIED.test(item.text)) continue                              // "vegetable", "microbial"
+        if (viaENumberOnly) { if (item.source && rule.okSources.includes(item.source) && E471_QUALIFIED.test(item.text)) continue } // unchanged
+        else if (sourceClears(rule, item)) continue                                                  // AUD-01: "fish gelatin", not "gelatin and vegetable oil"
       }
       let status = rule.s
       if (item.trace) { if (status !== 'haram') continue; status = 'doubtful' }                       // "may contain traces of pork"

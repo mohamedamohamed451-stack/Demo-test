@@ -275,3 +275,160 @@ describe('analyze: result shape and per-ingredient behaviour', () => {
     expect(analyze('lait, sel, présure').found.map((f) => f.id)).toEqual(['rennet'])
   })
 })
+
+describe('AUD-01: a stated source clears only the ingredient it qualifies (owner decisions D12 Q1-Q4, 2026-12-07)', () => {
+  const ids = (t) => analyze(t, { trusted: true }).found.map((f) => f.id)
+  it('the 12 audit inputs are warn: a source word of another ingredient, or a permitted source listed with an animal one, no longer clears the rule', () => {
+    // verbatim from the 2026-12-07 AUD-01/AUD-02 audit report; each one returned ok before this correction
+    for (const [t, rule] of [
+      ['Emulsifier: mono- and diglycerides and soy lecithin', 'mono'],
+      ['Sugar, gelatine and vegetable oil, water', 'gelatin'],
+      ['Milk, salt, rennet and soy lecithin', 'rennet'],
+      ['Sugar, gelatin (fish and bovine), water', 'gelatin'],
+      ['Sugar, gelatin (bovine or fish), water', 'gelatin'],
+      ['Milk, salt, rennet (microbial and animal)', 'rennet'],
+      ['سكر، زيت نباتي وجيلاتين', 'gelatin'],
+      ['Sugar, glucose syrup, gelatin and palm oil', 'gelatin'],
+      ['Sugar, glycerin and palm oil, water', 'glycerin'],
+      ['Sugar, collagen and coconut oil, water', 'collagen'],
+      ['Sugar, gelatin (fish/bovine), water', 'gelatin'],
+      ['Milk, salt, lipase (animal or microbial)', 'enzymes'],
+    ]) {
+      expect(analyze(t, { trusted: true }).v, t).toBe('warn'); expect(ids(t), t).toEqual([rule])
+    }
+  })
+  it('X-1: a bracket that mixes a permitted source with any other word attaches nothing, whatever that word is', () => {
+    expect(analyze('Sugar, gelatin (fish and venison), water', { trusted: true }).v).toBe('warn')
+    expect(ids('Sugar, gelatin (fish and venison), water')).toEqual(['gelatin'])
+  })
+  it('a source that directly qualifies the ingredient still clears it, as before (forms a-d)', () => {
+    for (const t of ['Fish gelatin, sugar', 'Sugar, gelatine (fish)', 'Microbial rennet, milk, salt', 'Vegetable glycerin, sugar',
+      'E471 (palm), sugar', 'E471 from palm oil, sugar', 'المكونات: سكر، جيلاتين سمك، ماء', 'Sugar, gelatin from fish']) {
+      expect(analyze(t, { trusted: true }).v, t).toBe('ok'); expect(ids(t), t).toEqual([])
+    }
+  })
+  it('Q2: several sources attached to one ingredient clear it only when every one is permitted for the rule', () => {
+    expect(analyze('Sugar, gelatin (fish or plant), water', { trusted: true }).v).toBe('ok')
+    expect(analyze('Sugar, gelatin (fish and bovine), water', { trusted: true }).v).toBe('warn')
+  })
+  it('the E471 mention rule is unchanged: a source word of another ingredient does not state the E471 source', () => {
+    expect(analyze('Sugar, vegetable oil (E471)', { trusted: true }).v).toBe('warn')
+    expect(ids('Sugar, vegetable oil (E471)')).toEqual(['mono'])
+  })
+  it('constructed: a chain or statement that adds an animal source or an unrecognised word to a permitted source blocks clearing', () => {
+    for (const t of ['Sugar, bovine and fish gelatin, water', 'Sugar, venison and fish gelatin, water', 'Sugar, fish gelatin (bovine), water',
+      'Sugar, gelatin from fish and bovine, water', 'سكر، جيلاتين سمك وغزال، ماء']) {
+      expect(analyze(t, { trusted: true }).v, t).toBe('warn'); expect(ids(t), t).toEqual(['gelatin'])
+    }
+  })
+  it('constructed: an E-number restating the ingredient, or a free-from phrase next to it, is not a source statement', () => {
+    for (const t of ['Sugar, vegetable glycerin (E422)', 'Sugar, pork-free fish gelatin']) {
+      expect(analyze(t, { trusted: true }).v, t).toBe('ok'); expect(ids(t), t).toEqual([])
+    }
+  })
+})
+
+describe('AUD-01 follow-up (owner, strict Q1): an unrecognised word in the source phrase blocks clearing', () => {
+  const ids = (t) => analyze(t, { trusted: true }).found.map((f) => f.id)
+  it.each(['Sugar, venison fish gelatin', 'Sugar, gelatin from fish venison'])('an unrecognised word in the same phrase as the source word gives warn, never ok: %s', (t) => {
+    expect(analyze(t, { trusted: true }).v).toBe('warn'); expect(ids(t)).toEqual(['gelatin'])
+  })
+  it('the qualified forms the owner listed keep their ok verdict', () => {
+    for (const t of ['Sugar, halal fish gelatine', 'Sugar, hydrolysed fish collagen', 'Sugar, gelatin from fish skin', 'Sugar, fish-derived gelatin',
+      'Sugar, gelatine (from fish)', 'Mono- and diglycerides of vegetable origin, sugar', 'Sugar, glycerin (E422) from palm oil',
+      'Sugar, vegetable mono- and diglycerides (E471)', 'سكر، جيلاتين نباتي']) {
+      expect(analyze(t, { trusted: true }).v, t).toBe('ok'); expect(ids(t), t).toEqual([])
+    }
+  })
+})
+
+describe('AUD-01 follow-up 2 (owner rules 1-6, findings F-1 and F-2): only an exactly approved source phrase clears', () => {
+  const v = (t) => analyze(t, { trusted: true }).v
+  const ids = (t) => analyze(t, { trusted: true }).found.map((f) => f.id)
+  // the exact must-warn inputs of the follow-up 2 authorization; each one returned ok before this correction
+  it.each([
+    ['F1-01', 'Sugar, skin fish gelatin', 'gelatin'],
+    ['F1-02', 'Sugar, gelatin from fish halal', 'gelatin'],
+    ['F1-03', 'Sugar, collagen from fish hydrolysed', 'collagen'],
+    ['F1-04', 'Sugar, gelatin from fish oils', 'gelatin'],
+    ['F1-05', 'Sugar, gelatine (fish oil)', 'gelatin'],
+    ['F1-06', 'Sugar, gelatine (of fish origin)', 'gelatin'],
+    ['F1-07', 'Sugar, gelatine (oil fish)', 'gelatin'],
+    ['F2-01', 'Sugar, fish gelatin (venison)', 'gelatin'],
+    ['F2-02', 'Sugar, gelatin from fish (venison)', 'gelatin'],
+    ['F2-03', 'Sugar, gelatin from fish (bovine)', 'gelatin'],
+    ['F2-04', 'Sugar, fish gelatin venison', 'gelatin'],
+    ['F2-05', 'Sugar, (venison) fish gelatin', 'gelatin'],
+    ['F2-06', 'Sugar, fish gelatin powder (bovine)', 'gelatin'],
+    ['F2-07', 'Sugar, fish gelatin with bovine', 'gelatin'],
+    ['F2-08', 'Sugar, fish gelatin (stabiliser)', 'gelatin'],
+  ])('%s must warn: %s', (_id, t, rule) => {
+    expect(v(t)).toBe('warn'); expect(ids(t)).toEqual([rule])
+  })
+  // the seven original controls, the nine owner-listed qualified forms and the six follow-up 2 keep cases, exact strings
+  it.each([
+    ['C-1', 'Fish gelatin, sugar'], ['C-2', 'Sugar, gelatine (fish)'], ['C-3', 'Microbial rennet, milk, salt'], ['C-4', 'Vegetable glycerin, sugar'],
+    ['C-5', 'E471 (palm), sugar'], ['C-6', 'E471 from palm oil, sugar'], ['C-7', 'المكونات: سكر، جيلاتين سمك، ماء'],
+    ['Q-1', 'Sugar, halal fish gelatine'], ['Q-2', 'Sugar, hydrolysed fish collagen'], ['Q-3', 'Sugar, gelatin from fish skin'],
+    ['Q-4', 'Sugar, fish-derived gelatin'], ['Q-5', 'Sugar, gelatine (from fish)'], ['Q-6', 'Mono- and diglycerides of vegetable origin, sugar'],
+    ['Q-7', 'Sugar, glycerin (E422) from palm oil'], ['Q-8', 'Sugar, vegetable mono- and diglycerides (E471)'], ['Q-9', 'سكر، جيلاتين نباتي'],
+    ['K-1', 'gelatin (fish or plant)'], ['K-2', 'E471 (palm)'], ['K-3', 'Sugar, gelatin (fish) and glycerin (vegetable)'],
+    ['K-4', 'Sugar, gelatin of fish origin'], ['K-5', 'Sugar, halal hydrolysed fish collagen'], ['K-6', 'Sugar, gelatin from fish oil'],
+  ])('%s stays ok: %s', (_id, t) => {
+    expect(v(t)).toBe('ok'); expect(ids(t)).toEqual([])
+  })
+  // constructed: the design choices made where the rules left room, each one failing safe
+  it.each([
+    ['D-1', 'an unclosed bracket never qualifies (rule 5)', 'Sugar, gelatin (fish'],
+    ['D-2', 'an unclosed bracket with an unknown word', 'Sugar, gelatin (fish and venison'],
+    ['D-3', 'halal after the source word', 'Sugar, fish halal gelatine'],
+    ['D-4', 'two source words without a joining word', 'Sugar, marine fish collagen'],
+    ['D-5', 'from with more than one source in a bracket', 'Sugar, gelatine (from fish or plant)'],
+    ['D-6', 'skin after of', 'Sugar, gelatin of fish skin'],
+    ['D-7', 'a position-bound word outside every approved phrase', 'Sugar, gelatin (fish) and vegetable oil'],
+    ['D-8', 'a bracket emptied by a free-from phrase', 'Sugar, fish gelatin (pork-free)'],
+    ['D-9', 'a comma inside the bracket', 'Sugar, gelatin (fish, plant)'],
+    ['D-10', 'an unknown word glued to the source word', 'Sugar, venison-fish gelatin'],
+    ['D-11', 'an E-number the vocabulary does not know', 'Sugar, fish gelatin and e330'],
+    ['D-12', 'an unknown word glued to a known word after the attachment', 'Sugar, gelatin (fish) and venison-fish'],
+    ['D-13', 'an unknown word glued onto the ingredient word', 'Sugar, fish gelatin-venison'],
+  ])('design choice %s (%s) warns: %s', (_id, _why, t) => {
+    expect(v(t)).toBe('warn')
+  })
+})
+
+describe('AUD-01 M-1 (owner, 2026-12-07): a permitted source never clears a mention that itself states a conflicting source', () => {
+  const v = (t) => analyze(t, { trusted: true }).v
+  const ids = (t) => analyze(t, { trusted: true }).found.map((f) => f.id)
+  // the exact must-warn inputs of the M-1 authorization: the enzymes rule's own mention "animal enzyme(s)" states an
+  // animal source, so a permitted source before it or in a bracket after it must not clear it
+  it.each([
+    ['M1-W1', 'Sugar, plant animal enzyme'],
+    ['M1-W2', 'Sugar, vegetable animal enzymes'],
+    ['M1-W3', 'Sugar, microbial animal enzymes'],
+    ['M1-W4', 'Sugar, animal enzymes (microbial)'],
+  ])('%s must warn: %s', (_id, t) => {
+    expect(v(t)).toBe('warn'); expect(ids(t)).toEqual(['enzymes'])
+  })
+  // the exact must-keep inputs of the M-1 authorization (the enzymes rule does not flag the bare word "enzymes")
+  it.each([
+    ['M1-K1', 'Sugar, microbial enzymes'],
+    ['M1-K2', 'Sugar, enzymes (microbial)'],
+    ['M1-K3', 'Sugar, plant enzymes'],
+  ])('%s stays ok: %s', (_id, t) => {
+    expect(v(t)).toBe('ok'); expect(ids(t)).toEqual([])
+  })
+  // constructed (not owner-listed): a permitted source attached to a flagged enzyme mention (forms a and b) still clears it
+  it.each([
+    ['M1-C1', 'Sugar, microbial lipase'],
+    ['M1-C2', 'Sugar, lipase (microbial)'],
+  ])('%s stays ok: %s', (_id, t) => {
+    expect(v(t)).toBe('ok'); expect(ids(t)).toEqual([])
+  })
+  // constructed (not owner-listed): a bracket that restates the mention is part of the mention, so its conflict counts too
+  it.each([
+    ['M1-C3', 'Sugar, microbial lipase (animal enzymes)'],
+  ])('%s must warn: %s', (_id, t) => {
+    expect(v(t)).toBe('warn'); expect(ids(t)).toEqual(['enzymes'])
+  })
+})
