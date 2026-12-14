@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { lookupProduct, lookupCodesFor, productUrl } from '../src/lib/productLookup.js'
 import { validGtin } from '../src/lib/scanCodes.js'
+import { analyze } from '../src/lib/data.js'
 
 /* WP-HS2 lookup-path tests. All Open Food Facts responses are fixtures — no live calls.
    Fixtures marked "recorded" are verbatim field subsets of real OFF API responses
@@ -638,5 +639,76 @@ describe('F-A1: Barcode-path regression for two adjacent link words after an E47
     expect(calls).toEqual([productUrl('3017624010701')])
     expect(o.kind).toBe('product'); expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(true)
     expect(o.conflict).toBe(false); expect(o.v).toBe('warn'); expect(o.found.map((f) => f.id)).toEqual(['mono'])
+  })
+})
+
+describe('WP-T1 Option A: primary-text veto when ingredients_text_en is selected', () => {
+  // simulated OFF-shaped fixtures (no live calls). Only the HTTP call is replaced; field selection, trust, the parser
+  // and the engine run for real. No fixture reproduces a real product's raw text. The flagged primary text reuses the
+  // existing "Gélatine de porc" fixture above, which the existing pork and gelatin rules already flag.
+  const CLEAN_EN = 'Sugar, water, salt'
+  const FLAGGED_PRIMARY = 'Gélatine de porc, sucre, eau'
+  const lookup = (product) => lookupProduct('3017624010701', { fetchFn: stubFetch({ '3017624010701': { status: 1, code: '3017624010701', product: { product_name: 'Test Product', brands: 'Test Brand', labels: '', ...product } } }) })
+
+  it('S1: a clean English field cannot hide a flag in a differing primary text -> unknown, not ok, with the field conflict reported', async () => {
+    // controls: the English field alone is ok, and the untrusted primary text alone is flagged by existing rules
+    const englishOnly = await lookup({ lang: 'en', ingredients_text_en: CLEAN_EN, ingredients_text: '' })
+    expect(englishOnly.v).toBe('ok'); expect(englishOnly.ingredientsSource).toBe('ingredients_text_en')
+    const primaryAlone = analyze(FLAGGED_PRIMARY, { trusted: false })
+    expect(primaryAlone.v).toBe('bad'); expect(primaryAlone.found.map((f) => f.id)).toEqual(['pork', 'gelatin'])
+
+    const o = await lookup({ lang: 'en', ingredients_text_en: CLEAN_EN, ingredients_text: FLAGGED_PRIMARY })
+    expect(o.kind).toBe('product')
+    expect(o.v).toBe('unknown')
+    expect(o.fieldConflict).toBe(true)
+    expect(o.primaryFound.map((f) => f.id)).toEqual(['pork', 'gelatin'])
+    // the main English analysis is kept as it was: same source, same trust, same (empty) flags
+    expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.ingredientsText).toBe(CLEAN_EN)
+    expect(o.trusted).toBe(true); expect(o.found).toEqual([])
+    expect(o.conflict).toBe(false) // the name-conflict field keeps its own meaning
+  })
+
+  it('S2: with no English field the existing generic-field fallback is used and the pork/gelatin text stays bad', async () => {
+    const o = await lookup({ lang: 'fr', ingredients_text: FLAGGED_PRIMARY })
+    expect(o.ingredientsSource).toBe('ingredients_text'); expect(o.ingredientsText).toBe(FLAGGED_PRIMARY)
+    expect(o.trusted).toBe(false)
+    expect(o.v).toBe('bad'); expect(o.found.map((f) => f.id)).toEqual(['pork', 'gelatin'])
+    expect(o.fieldConflict).toBe(false); expect(o.primaryFound).toEqual([])
+  })
+
+  it('S3: a differing but clean primary text does not downgrade a clean English verdict', async () => {
+    const o = await lookup({ lang: 'en', ingredients_text_en: CLEAN_EN, ingredients_text: 'Sugar, water, salt, sunflower oil' })
+    expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(true)
+    expect(o.v).toBe('ok')
+    expect(o.fieldConflict).toBe(false); expect(o.primaryFound).toEqual([])
+  })
+
+  it('S4: identical fields (also when they differ only in whitespace) report no conflict and keep the result', async () => {
+    for (const primary of [CLEAN_EN, '  Sugar,\n water,   salt \t']) {
+      const o = await lookup({ lang: 'en', ingredients_text_en: CLEAN_EN, ingredients_text: primary })
+      expect(o.v, JSON.stringify(primary)).toBe('ok')
+      expect(o.fieldConflict, JSON.stringify(primary)).toBe(false); expect(o.primaryFound).toEqual([])
+    }
+  })
+
+  it('S5: non-English lang metadata with a differing clean primary text never triggers the veto on its own', async () => {
+    const o = await lookup({ lang: 'fr', ingredients_text_en: CLEAN_EN, ingredients_text: 'Sucre, eau, sel' })
+    expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(true)
+    expect(o.v).toBe('ok')
+    expect(o.fieldConflict).toBe(false); expect(o.primaryFound).toEqual([])
+  })
+
+  it('negative-only: an English warn or bad verdict is never changed by a flagged primary text', async () => {
+    const warn = await lookup({ lang: 'en', ingredients_text_en: 'Sugar, glucose syrup, gelatin', ingredients_text: FLAGGED_PRIMARY })
+    expect(warn.v).toBe('warn'); expect(warn.fieldConflict).toBe(false)
+    const bad = await lookup({ lang: 'en', ingredients_text_en: 'Pork, salt, sugar', ingredients_text: 'Gélatine, sucre, eau' })
+    expect(bad.v).toBe('bad'); expect(bad.fieldConflict).toBe(false)
+  })
+
+  it('negative-only: a clean primary text never raises an untrusted English unknown to ok', async () => {
+    // unusable English field, unusable generic field: selection stays on the English field, untrusted
+    const o = await lookup({ lang: 'en', ingredients_text_en: 'qwerty asdfgh zxcvbn', ingredients_text: 'zzzz xxxx yyyy' })
+    expect(o.ingredientsSource).toBe('ingredients_text_en'); expect(o.trusted).toBe(false)
+    expect(o.v).toBe('unknown'); expect(o.fieldConflict).toBe(false)
   })
 })

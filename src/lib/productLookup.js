@@ -70,6 +70,28 @@ function selectIngredients(p, str) {
   return { text: '', source: null, usable: false }
 }
 
+/* WP-T1 Option A: primary-text veto. When the English field is selected, OFF's generic
+   ingredients_text (the product's primary-language list) can still name an ingredient the
+   English translation leaves out. If that text differs from the selected English text, it
+   is analyzed UNTRUSTED with the same analyzer and rules; any existing bad/warn flag in it
+   turns a clean English verdict into "unknown". Negative-only: it can only lower "ok" —
+   never raise a verdict, never change bad/warn/unknown, never replace the English flags —
+   and p.lang plays no part in it.
+   Comparison: two texts are the same when they are equal after trimming and collapsing
+   every run of whitespace to one space. Nothing else (case, punctuation, accents) is
+   folded, so any non-whitespace difference counts as different. */
+const sameIngredientText = (a, b) => a.trim().replace(/\s+/g, ' ') === b.trim().replace(/\s+/g, ' ')
+
+function primaryTextVeto(sel, p, str, mainVerdict) {
+  const none = { fieldConflict: false, primaryFound: [] }
+  if (mainVerdict !== 'ok' || sel.source !== 'ingredients_text_en') return none
+  const primary = str(p.ingredients_text)
+  if (!primary.trim() || sameIngredientText(primary, sel.text)) return none
+  const check = analyze(primary, { trusted: false })
+  if (check.v !== 'bad' && check.v !== 'warn') return none
+  return { fieldConflict: true, primaryFound: check.found }
+}
+
 function productOutcome(norm, lookupCode, p) {
   const str = (v) => (typeof v === 'string' ? v : '')
   const name = [str(p.product_name), str(p.brands)].filter((v) => v.trim()).join(' · ') || 'Product'
@@ -86,11 +108,14 @@ function productOutcome(norm, lookupCode, p) {
   let v = base.v
   if (conflict) v = 'unknown' // conflicting evidence is reported, never silently clean
   if (!hasIngredients && v === 'ok') v = 'unknown' // missing data never silently produces ok
+  const { fieldConflict, primaryFound } = primaryTextVeto(sel, p, str, base.v)
+  if (fieldConflict) v = 'unknown' // WP-T1: a flag in the primary text vetoes a clean English verdict
   return {
     kind: 'product', code: norm.original, lookupCode, name,
     v, found: base.found, cert: base.cert,
     nameVerdict, conflict, hasIngredients, trusted,
     ingredientsText: sel.text, ingredientsSource: sel.source,
+    fieldConflict, primaryFound,
   }
 }
 
